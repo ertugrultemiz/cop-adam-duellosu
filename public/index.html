@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Çöp Adam Düellosu</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #1d1f24; color: #eee; }
+  button { font: inherit; padding: 8px 14px; border: 0; border-radius: 6px; background: #3b82f6; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.sec { background: #444a55; }
+  button.on { background: #f59e0b; color: #111; }
+  input, select { font: inherit; padding: 8px; border-radius: 6px; border: 1px solid #555; background: #2a2d34; color: #eee; }
+  #join { max-width: 360px; margin: 10vh auto; display: flex; flex-direction: column; gap: 10px; text-align: center; }
+  #join h1 { margin: 0 0 8px; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  #err { color: #f87171; min-height: 1.2em; }
+  #game { display: none; padding: 10px; gap: 12px; }
+  #main { flex: 1; min-width: 0; }
+  #side { width: 250px; display: flex; flex-direction: column; gap: 10px; }
+  canvas { width: 100%; display: block; background: #f4efe3; border-radius: 8px; cursor: crosshair; touch-action: none; }
+  #bar { height: 10px; background: #333; border-radius: 5px; overflow: hidden; margin: 6px 0; }
+  #barFill { height: 100%; width: 0; background: #22c55e; }
+  #status { font-size: 18px; font-weight: 600; min-height: 1.4em; }
+  #controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .card { background: #2a2d34; border-radius: 8px; padding: 10px; }
+  .pl { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  .hp { margin-left: auto; letter-spacing: 1px; color: #f87171; }
+  .dead { opacity: .4; text-decoration: line-through; }
+  .hint { font-size: 13px; color: #aaa; line-height: 1.4; }
+  @media (max-width: 800px) { #game { flex-direction: column; } #side { width: auto; } }
+</style>
+</head>
+<body>
+
+<div id="join">
+  <h1>🔫 Çöp Adam Düellosu</h1>
+  <input id="name" placeholder="Adın" maxlength="14">
+  <button id="createBtn">Yeni oda kur</button>
+  <div class="row">
+    <input id="code" placeholder="Oda kodu" maxlength="4" style="text-transform:uppercase">
+    <button id="joinBtn">Katıl</button>
+  </div>
+  <div id="err"></div>
+  <p class="hint">Herkes süre bitmeden nereye gideceğini ve nereye nişan alacağını seçer.
+    Süre bitince herkes aynı anda hareket eder ve ateş eder. Son ayakta kalan kazanır!</p>
+</div>
+
+<div id="game">
+  <div id="main">
+    <div id="status"></div>
+    <div id="bar"><div id="barFill"></div></div>
+    <canvas id="cv" width="1000" height="600"></canvas>
+    <div id="controls">
+      <button id="modeMove" class="on">🏃 Konum seç</button>
+      <button id="modeAim" class="sec">🎯 Nişan al</button>
+      <button id="readyBtn">✅ Hazırım</button>
+      <span class="hint">Sol tık: seçili mod · Sağ tık: nişan</span>
+    </div>
+  </div>
+  <div id="side">
+    <div class="card">
+      <div>Oda: <b id="roomCode" style="font-size:22px;letter-spacing:2px"></b></div>
+      <button id="copyBtn" class="sec" style="margin-top:6px;width:100%">🔗 Davet linkini kopyala</button>
+    </div>
+    <div class="card" id="players"></div>
+    <div class="card" id="hostBox">
+      <div style="margin-bottom:6px">Tur süresi:
+        <select id="planTime">
+          <option value="5">5 sn</option><option value="8">8 sn</option>
+          <option value="10" selected>10 sn</option><option value="15">15 sn</option><option value="20">20 sn</option>
+        </select>
+      </div>
+      <button id="startBtn" style="width:100%">Oyunu başlat</button>
+    </div>
+    <div class="card hint">
+      • Her tur en fazla belli bir mesafe gidebilirsin (daire).<br>
+      • Mermi duvarlardan geçmez, ilk vurduğu kişide durur.<br>
+      • Her vuruş 1 can götürür. Canın 3.<br>
+      • Hazırım'a basınca seçimin kilitlenir; herkes hazırsa süre beklenmez.
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+let ws, myId = null, S = null;            // S: sunucudan gelen son durum
+let plan = { move: null, aim: null }, mode = 'move', hover = null;
+let deadline = 0, total = 1, anim = null;
+
+$('name').value = localStorage.getItem('name') || '';
+const urlRoom = new URLSearchParams(location.search).get('room');
+if (urlRoom) $('code').value = urlRoom.toUpperCase();
+
+function connect(first) {
+  const name = $('name').value.trim();
+  if (!name) { $('err').textContent = 'Önce adını yaz.'; return; }
+  localStorage.setItem('name', name);
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({ ...first, name }));
+  ws.onmessage = e => onMsg(JSON.parse(e.data));
+  ws.onclose = () => { if (myId) { $('status').textContent = '❌ Bağlantı koptu. Sayfayı yenile.'; } };
+}
+$('createBtn').onclick = () => connect({ t: 'create' });
+$('joinBtn').onclick = () => connect({ t: 'join', code: $('code').value });
+$('code').onkeydown = e => { if (e.key === 'Enter') $('joinBtn').click(); };
+
+const send = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
+
+function onMsg(m) {
+  if (m.t === 'error') { $('err').textContent = m.msg; alert(m.msg); return; }
+  if (m.t === 'joined') {
+    myId = m.id;
+    $('join').style.display = 'none'; $('game').style.display = 'flex';
+    $('roomCode').textContent = m.code;
+    history.replaceState(null, '', '?room=' + m.code);
+  }
+  if (m.t === 'state') {
+    const prevRound = S && S.round, prevPhase = S && S.phase;
+    S = m; anim = null;
+    if (S.phase === 'plan' && (S.round !== prevRound || prevPhase !== 'plan')) {
+      plan = { move: null, aim: null }; setMode('move');
+      total = S.planTime * 1000;
+    }
+    if (S.phase === 'plan') deadline = performance.now() + S.remaining;
+    updateUI();
+  }
+  if (m.t === 'resolve') {
+    anim = { start: performance.now(), ...m };
+    S.phase = 'resolve';
+    updateUI();
+  }
+}
+
+function me() { return S && S.players.find(p => p.id === myId); }
+
+function setMode(m) {
+  mode = m;
+  $('modeMove').className = m === 'move' ? 'on' : 'sec';
+  $('modeAim').className = m === 'aim' ? 'on' : 'sec';
+}
+$('modeMove').onclick = () => setMode('move');
+$('modeAim').onclick = () => setMode('aim');
+$('readyBtn').onclick = () => { send({ t: 'plan', ...plan, ready: true }); };
+$('startBtn').onclick = () => {
+  if (S.phase === 'over') send({ t: 'lobby' });
+  send({ t: 'start', planTime: +$('planTime').value });
+};
+$('copyBtn').onclick = () => {
+  navigator.clipboard.writeText(location.href).then(() => { $('copyBtn').textContent = '✔ Kopyalandı'; setTimeout(() => $('copyBtn').textContent = '🔗 Davet linkini kopyala', 1500); });
+};
+
+function updateUI() {
+  const m = me(), isHost = S.hostId === myId;
+  const canPlan = S.phase === 'plan' && m && m.alive && !m.ready;
+  $('hostBox').style.display = isHost && (S.phase === 'lobby' || S.phase === 'over') ? '' : 'none';
+  $('startBtn').textContent = S.phase === 'over' ? 'Tekrar oyna' : 'Oyunu başlat';
+  $('startBtn').disabled = S.players.length < 2;
+  ['modeMove', 'modeAim', 'readyBtn'].forEach(id => $(id).disabled = !canPlan);
+  $('readyBtn').textContent = m && m.ready ? '🔒 Kilitlendi' : '✅ Hazırım';
+
+  let st = '';
+  if (S.phase === 'lobby') st = isHost ? (S.players.length < 2 ? 'Arkadaşlarının katılmasını bekle…' : 'Hazır olunca başlat!') : 'Oda sahibinin başlatması bekleniyor…';
+  else if (S.phase === 'plan') st = !m || !m.alive ? `Tur ${S.round} — izliyorsun 👀` : m.ready ? `Tur ${S.round} — diğerleri bekleniyor…` : `Tur ${S.round} — konumunu ve nişanını seç!`;
+  else if (S.phase === 'resolve') st = '💥 ATEŞ!';
+  else if (S.phase === 'over') { const w = S.players.find(p => p.id === S.winnerId); st = w ? `🏆 ${w.name} kazandı!` : '☠️ Herkes öldü — berabere!'; }
+  $('status').textContent = st;
+
+  $('players').innerHTML = '<b>Oyuncular</b>' + S.players.map(p => `
+    <div class="pl ${S.phase !== 'lobby' && !p.alive ? 'dead' : ''}">
+      <span class="dot" style="background:${p.color}"></span>
+      <span>${esc(p.name)}${p.id === myId ? ' (sen)' : ''}${p.id === S.hostId ? ' 👑' : ''}${S.phase === 'plan' && p.ready ? ' ✔' : ''}</span>
+      <span class="hp">${S.phase === 'lobby' ? (p.wins ? '🏆' + p.wins : '') : '♥'.repeat(p.hp)}</span>
+    </div>`).join('');
+}
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ---- Girdi ----
+function toMap(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * cv.width / r.width, y: (e.clientY - r.top) * cv.height / r.height };
+}
+function clampMove(p) {
+  const m = me(), M = S.map;
+  let dx = p.x - m.x, dy = p.y - m.y; const d = Math.hypot(dx, dy);
+  if (d > M.MAX_MOVE) { dx *= M.MAX_MOVE / d; dy *= M.MAX_MOVE / d; }
+  return { x: Math.max(M.R, Math.min(M.W - M.R, m.x + dx)), y: Math.max(M.R, Math.min(M.H - M.R, m.y + dy)) };
+}
+function inWall(p) {
+  const R = S.map.R;
+  return S.map.walls.some(w => p.x > w.x - R && p.x < w.x + w.w + R && p.y > w.y - R && p.y < w.y + w.h + R);
+}
+function canPlan() { const m = me(); return S && S.phase === 'plan' && m && m.alive && !m.ready; }
+
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('pointermove', e => { hover = toMap(e); });
+cv.addEventListener('pointerleave', () => { hover = null; });
+cv.addEventListener('pointerdown', e => {
+  if (!canPlan()) return;
+  const p = toMap(e);
+  const useAim = e.button === 2 || mode === 'aim';
+  if (useAim) plan.aim = p;
+  else {
+    const mv = clampMove(p);
+    if (inWall(mv)) return;
+    plan.move = mv;
+    if (!plan.aim) setMode('aim');
+  }
+  send({ t: 'plan', ...plan });
+});
+
+// ---- Çizim ----
+function drawStick(x, y, color, facing, opts = {}) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = opts.alpha ?? 1;
+  if (opts.dead) { ctx.rotate(Math.PI / 2); color = '#888'; }
+  ctx.strokeStyle = opts.flash ? '#ff0000' : color;
+  ctx.lineWidth = 3; ctx.lineCap = 'round';
+  const flip = Math.cos(facing) < 0 ? -1 : 1;
+  // kafa
+  ctx.beginPath(); ctx.arc(0, -20, 6, 0, Math.PI * 2); ctx.stroke();
+  // gövde
+  ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(0, 4);
+  // bacaklar
+  ctx.moveTo(0, 4); ctx.lineTo(-7, 18); ctx.moveTo(0, 4); ctx.lineTo(7, 18);
+  // boştaki kol
+  ctx.moveTo(0, -10); ctx.lineTo(-8 * flip, 0);
+  ctx.stroke();
+  // silahlı kol
+  if (!opts.dead) {
+    const ax = Math.cos(facing), ay = Math.sin(facing);
+    ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(ax * 13, -10 + ay * 13); ctx.stroke();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(ax * 12, -10 + ay * 12); ctx.lineTo(ax * 22, -10 + ay * 22); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawLabel(p, x, y) {
+  ctx.font = '13px system-ui'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#222';
+  ctx.fillText(p.name + (p.id === myId ? ' (sen)' : ''), x, y - 34);
+  if (p.alive) { ctx.fillStyle = '#d00'; ctx.fillText('♥'.repeat(p.hp), x, y - 48); }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!S) return;
+  const M = S.map;
+
+  // zemin ızgarası
+  ctx.strokeStyle = '#e6dfcf'; ctx.lineWidth = 1;
+  for (let x = 0; x <= M.W; x += 50) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, M.H); ctx.stroke(); }
+  for (let y = 0; y <= M.H; y += 50) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(M.W, y); ctx.stroke(); }
+  // duvarlar
+  ctx.fillStyle = '#6b5b45';
+  M.walls.forEach(w => ctx.fillRect(w.x, w.y, w.w, w.h));
+
+  // zamanlayıcı
+  if (S.phase === 'plan') {
+    const left = Math.max(0, deadline - now);
+    $('barFill').style.width = (left / total * 100) + '%';
+    $('barFill').style.background = left < 3000 ? '#ef4444' : '#22c55e';
+    ctx.font = 'bold 40px system-ui'; ctx.textAlign = 'right'; ctx.fillStyle = left < 3000 ? '#d00' : '#444';
+    ctx.fillText(Math.ceil(left / 1000), M.W - 15, 45);
+  } else $('barFill').style.width = '0%';
+
+  const m = me();
+  // kendi planım
+  if (S.phase === 'plan' && m && m.alive) {
+    ctx.setLineDash([6, 6]); ctx.strokeStyle = m.color; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(m.x, m.y, M.MAX_MOVE, 0, Math.PI * 2); ctx.stroke();
+    const base = plan.move || m;
+    if (plan.move) {
+      ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(plan.move.x, plan.move.y); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    const aimP = plan.aim || (mode === 'aim' && !m.ready && hover);
+    if (aimP) {
+      ctx.strokeStyle = plan.aim ? 'rgba(220,0,0,.8)' : 'rgba(220,0,0,.3)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(base.x, base.y - 10); ctx.lineTo(aimP.x, aimP.y); ctx.stroke();
+      ctx.beginPath(); ctx.arc(aimP.x, aimP.y, 8, 0, Math.PI * 2); ctx.moveTo(aimP.x - 12, aimP.y); ctx.lineTo(aimP.x + 12, aimP.y);
+      ctx.moveTo(aimP.x, aimP.y - 12); ctx.lineTo(aimP.x, aimP.y + 12); ctx.stroke();
+    }
+    if (plan.move) {
+      const f = plan.aim ? Math.atan2(plan.aim.y - plan.move.y, plan.aim.x - plan.move.x) : m.facing;
+      drawStick(plan.move.x, plan.move.y, m.color, f, { alpha: .45 });
+    } else if (mode === 'move' && hover && !m.ready) {
+      const h = clampMove(hover);
+      drawStick(h.x, h.y, inWall(h) ? '#999' : m.color, m.facing, { alpha: .2 });
+    }
+  }
+
+  // animasyon zamanlaması
+  const t = anim ? now - anim.start : 0;
+  const MOVE_T = 800, SHOT_START = 950, SHOT_T = 300;
+  const moveK = anim ? Math.min(1, t / MOVE_T) : 1;
+  const ease = k => k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+
+  // oyuncular
+  for (const p of S.players) {
+    if (S.phase === 'lobby' || p.x < 0) continue;
+    let x = p.x, y = p.y, facing = p.facing;
+    let flash = false;
+    if (anim) {
+      const mv = anim.moves.find(q => q.id === p.id);
+      if (mv) { const k = ease(moveK); x = mv.from.x + (mv.to.x - mv.from.x) * k; y = mv.from.y + (mv.to.y - mv.from.y) * k; }
+      const sh = anim.shots.find(s => s.id === p.id);
+      if (sh && t > MOVE_T) facing = Math.atan2(sh.to.y - sh.from.y, sh.to.x - sh.from.x);
+      const hits = anim.shots.filter(s => s.hitId === p.id).length;
+      if (hits && t > SHOT_START + SHOT_T) flash = Math.floor(t / 100) % 2 === 0;
+    }
+    drawStick(x, y, p.color, facing, { dead: !p.alive, flash });
+    drawLabel(p, x, y);
+  }
+
+  // mermiler
+  if (anim && t > SHOT_START) {
+    const k = Math.min(1, (t - SHOT_START) / SHOT_T);
+    for (const s of anim.shots) {
+      const ex = s.from.x + (s.to.x - s.from.x) * k, ey = s.from.y + (s.to.y - s.from.y) * k;
+      const sx = s.from.x, sy = s.from.y - 10;
+      ctx.strokeStyle = k < 1 ? '#f59e0b' : 'rgba(245,158,11,' + Math.max(0, 1 - (t - SHOT_START - SHOT_T) / 600) + ')';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey - 10 * (1 - k)); ctx.stroke();
+      if (t - SHOT_START < 120) { ctx.fillStyle = '#ffd54a'; ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.fill(); }
+    }
+    if (k >= 1) {
+      ctx.font = 'bold 22px system-ui'; ctx.textAlign = 'center';
+      const counted = new Map();
+      for (const s of anim.shots) if (s.hitId) counted.set(s.hitId, (counted.get(s.hitId) || 0) + 1);
+      for (const [id, n] of counted) {
+        const mv = anim.moves.find(q => q.id === id); if (!mv) continue;
+        const rise = (t - SHOT_START - SHOT_T) / 30;
+        ctx.fillStyle = '#d00'; ctx.fillText('-' + n, mv.to.x + 20, mv.to.y - 40 - rise);
+      }
+    }
+  }
+
+  if (S.phase === 'lobby') {
+    ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(0, 0, M.W, M.H);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = 'bold 36px system-ui';
+    ctx.fillText('Oda kodu: ' + S.code, M.W / 2, M.H / 2 - 10);
+    ctx.font = '20px system-ui';
+    ctx.fillText(S.players.length + ' oyuncu bekliyor', M.W / 2, M.H / 2 + 30);
+  }
+  if (S.phase === 'over') {
+    const w = S.players.find(p => p.id === S.winnerId);
+    ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(0, 0, M.W, M.H);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = 'bold 42px system-ui';
+    ctx.fillText(w ? '🏆 ' + w.name + ' kazandı!' : 'Berabere!', M.W / 2, M.H / 2);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
